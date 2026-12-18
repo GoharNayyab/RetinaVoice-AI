@@ -1,0 +1,46 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.pem
+*.key
+
+# Python and tooling
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# Private local demo data and logs
+*.db
+*.db-*
+*.sqlite*
+*.log
+recordings/
+sessions/
+
+# Downloaded model weights and datasets
+models/
+sample_images/
+*.onnx
+*.safetensors
+*.pt
+*.bin
+*.zip
+
+# Scratch copies and backups
+*_backup.py
+*_working*.py
+*_pre_*.py
+agent_final.py
+dashboard_final.py
+dashboard_voice.py
+.DS_Store
+Thumbs.db
