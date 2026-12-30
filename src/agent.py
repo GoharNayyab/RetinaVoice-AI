@@ -3,7 +3,8 @@ import logging
 import time as clock
 import uuid
 import textwrap
-import sqlite3
+import asyncio
+import os
 from pathlib import Path
 from datetime import datetime, timedelta
 
@@ -22,12 +23,13 @@ from livekit.agents import (
     room_io,
 )
 from livekit.plugins import ai_coustics
+from retinavoice_db import Store, StorageError, Conflict, scope_for_room, is_public_room, DEMO_SECONDS
 
 logger = logging.getLogger("retinavoice")
 
 load_dotenv(".env.local")
 
-DB_PATH = Path(__file__).resolve().parent.parent / "retinavoice.db"
+STORE = Store(require_cloud=os.getenv("LIVEKIT_AGENT_DEPLOYMENT") == "production")
 
 # synthetic patient records
 PATIENTS = {
@@ -56,40 +58,12 @@ DOCTORS = [
 TIMES = ["10:00 AM", "11:30 AM", "02:00 PM"]
 
 
-# initialize appointment database
-def init_db():
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS appointments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                patient_id TEXT NOT NULL,
-                doctor TEXT NOT NULL,
-                date TEXT NOT NULL,
-                time TEXT NOT NULL,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(doctor, date, time)
-            )
-        """)
-
-
-def init_analytics():
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS call_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, call_id TEXT NOT NULL,
-            event TEXT NOT NULL, details TEXT NOT NULL,
-            latency_ms REAL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
-        conn.execute("""CREATE TABLE IF NOT EXISTS review_requests (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id TEXT NOT NULL,
-            reason TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
-
-
-def available_slots():
+def available_slots(scope):
     slots = []
-
-    with sqlite3.connect(DB_PATH) as conn:
-        booked = set(conn.execute(
-            "SELECT doctor, date, time FROM appointments"
-        ).fetchall())
+    booked = set(STORE.fetch(
+        "SELECT doctor, date, time FROM rv_appointments WHERE scope=?",
+        (scope,),
+    ))
 
     for offset in range(1, 4):
         date = (datetime.now() + timedelta(days=offset)).strftime(
@@ -113,6 +87,9 @@ class Assistant(Agent):
     def __init__(self) -> None:
         self.patient_id = None
         self.call_id = uuid.uuid4().hex
+        self.scope = self.call_id
+        self.event_queue = asyncio.Queue(maxsize=256)
+        self.closed_recorded = False
 
         super().__init__(
             llm=inference.LLM(
@@ -158,7 +135,9 @@ class Assistant(Agent):
                 - Use list_appointments before cancelling or rescheduling.
                 - Confirm the exact reference and proposed change before acting.
                 - Use request_human_review when a verified caller requests staff assistance.
-                - A review request is only a local simulated queue entry, not a live transfer.
+                - A review request is only a simulated queue entry, not a live transfer.
+                - This is a portfolio demo; ask callers to use only synthetic
+                  information, not their own personal or medical details.
                 - For urgent symptoms, recommend immediate emergency eye care first.
                 - Speak English or Urdu if requested and supported; if speech recognition
                   fails, offer English or ask the caller to repeat. Do not claim fluency.
@@ -183,12 +162,26 @@ class Assistant(Agent):
         )
 
     def record_event(self, event, details="", latency_ms=None):
+        if event == "call_closed":
+            if self.closed_recorded:
+                return
+            self.closed_recorded = True
         try:
-            with sqlite3.connect(DB_PATH) as conn:
-                conn.execute("INSERT INTO call_events (call_id,event,details,latency_ms) VALUES (?,?,?,?)",
-                             (self.call_id, event, details, latency_ms))
-        except sqlite3.Error:
-            logger.exception("Analytics write failed")
+            self.event_queue.put_nowait((event, details, latency_ms))
+        except asyncio.QueueFull:
+            logger.warning("Demo event queue full; dropped an event.")
+
+    async def event_writer(self):
+        while True:
+            event, details, latency = await self.event_queue.get()
+            try:
+                await asyncio.to_thread(
+                    STORE.log_event, self.scope, self.call_id, event, details, latency
+                )
+            except StorageError:
+                logger.warning("Could not save a demo event.")
+            finally:
+                self.event_queue.task_done()
 
     @function_tool
     async def verify_patient(
@@ -249,7 +242,10 @@ class Assistant(Agent):
             return "Patient verification is required first."
 
         start = clock.perf_counter()
-        slots = available_slots()[:6]
+        try:
+            slots = (await asyncio.to_thread(available_slots, self.scope))[:6]
+        except StorageError:
+            return "Appointment availability is temporarily unavailable. Please try again."
         self.record_event("availability_checked", latency_ms=(clock.perf_counter()-start)*1000)
 
         if not slots:
@@ -290,23 +286,18 @@ class Assistant(Agent):
             "time": time,
         }
 
-        if slot not in available_slots():
-            return "That appointment is unavailable. Check availability again."
-
         try:
-            with sqlite3.connect(DB_PATH) as conn:
-                cursor = conn.execute(
-                    """
-                    INSERT INTO appointments
-                    (patient_id, doctor, date, time)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (self.patient_id, doctor, date, time),
-                )
-                booking_id = cursor.lastrowid
-
-        except sqlite3.IntegrityError:
+            if slot not in await asyncio.to_thread(available_slots, self.scope):
+                return "That appointment is unavailable. Check availability again."
+            booking_id = await asyncio.to_thread(
+                STORE.insert_id,
+                "INSERT INTO rv_appointments (scope,patient_id,doctor,date,time) VALUES (?,?,?,?,?)",
+                (self.scope, self.patient_id, doctor, date, time),
+            )
+        except Conflict:
             return "That appointment was already booked. Choose another slot."
+        except StorageError:
+            return "Booking could not be saved. Please try again."
 
         logger.info("Demo appointment booked")
         self.record_event("appointment_booked")
@@ -325,9 +316,12 @@ class Assistant(Agent):
         if not self.patient_id:
             return "Patient verification is required first."
         try:
-            with sqlite3.connect(DB_PATH) as conn:
-                rows = conn.execute("SELECT id,doctor,date,time FROM appointments WHERE patient_id=? AND date>=? ORDER BY date,time", (self.patient_id, datetime.now().date().isoformat())).fetchall()
-        except sqlite3.Error:
+            rows = await asyncio.to_thread(
+                STORE.fetch,
+                "SELECT id,doctor,date,time FROM rv_appointments WHERE scope=? AND patient_id=? AND date>=? ORDER BY date,time",
+                (self.scope,self.patient_id,datetime.now().date().isoformat()),
+            )
+        except StorageError:
             return "Unable to retrieve appointments. Please try again."
         self.record_event("appointments_listed")
         return "\n".join(f"RVB{i:04d}: {d}, {day}, {t}" for i,d,day,t in rows) or "No upcoming simulated appointments."
@@ -344,10 +338,12 @@ class Assistant(Agent):
             return "Invalid booking reference. List appointments first."
         start = clock.perf_counter()
         try:
-            with sqlite3.connect(DB_PATH) as conn:
-                cur = conn.execute("DELETE FROM appointments WHERE id=? AND patient_id=? AND date>=?", (int(ref[3:]), self.patient_id, datetime.now().date().isoformat()))
-                changed = cur.rowcount
-        except sqlite3.Error:
+            changed = await asyncio.to_thread(
+                STORE.write,
+                "DELETE FROM rv_appointments WHERE id=? AND scope=? AND patient_id=? AND date>=?",
+                (int(ref[3:]),self.scope,self.patient_id,datetime.now().date().isoformat()),
+            )
+        except StorageError:
             return "Cancellation failed. Please try again."
         if not changed:
             return "No matching upcoming appointment for this patient."
@@ -364,16 +360,18 @@ class Assistant(Agent):
         ref = reference.strip().upper().replace(" ", "")
         if not ref.startswith("RVB") or not ref[3:].isdigit():
             return "Invalid booking reference. List appointments first."
-        if {"doctor":doctor,"date":date,"time":time} not in available_slots():
-            return "New slot unavailable. Check availability again."
         start = clock.perf_counter()
         try:
-            with sqlite3.connect(DB_PATH) as conn:
-                cur = conn.execute("UPDATE appointments SET doctor=?,date=?,time=? WHERE id=? AND patient_id=? AND date>=?", (doctor,date,time,int(ref[3:]),self.patient_id,datetime.now().date().isoformat()))
-                changed = cur.rowcount
-        except sqlite3.IntegrityError:
+            if {"doctor":doctor,"date":date,"time":time} not in await asyncio.to_thread(available_slots, self.scope):
+                return "New slot unavailable. Check availability again."
+            changed = await asyncio.to_thread(
+                STORE.write,
+                "UPDATE rv_appointments SET doctor=?,date=?,time=? WHERE id=? AND scope=? AND patient_id=? AND date>=?",
+                (doctor,date,time,int(ref[3:]),self.scope,self.patient_id,datetime.now().date().isoformat()),
+            )
+        except Conflict:
             return "New slot already booked. Original appointment unchanged."
-        except sqlite3.Error:
+        except StorageError:
             return "Rescheduling failed. Please try again."
         if not changed:
             return "No matching upcoming appointment for this patient."
@@ -386,17 +384,16 @@ class Assistant(Agent):
         if not self.patient_id:
             return "Patient verification is required first. For urgent symptoms seek immediate emergency care without waiting."
         try:
-            with sqlite3.connect(DB_PATH) as conn:
-                cur = conn.execute("INSERT INTO review_requests (patient_id,reason) VALUES (?,?)", (self.patient_id, reason[:500]))
-                ref = cur.lastrowid
-        except sqlite3.Error:
+            ref = await asyncio.to_thread(
+                STORE.insert_id,
+                "INSERT INTO rv_review_requests (scope,patient_id,reason) VALUES (?,?,?)",
+                (self.scope,self.patient_id,reason[:500]),
+            )
+        except StorageError:
             return "Unable to save simulated review request."
         self.record_event("human_review_requested")
-        return f"Simulated staff review request RVR{ref:04d} saved locally. No real staff have been contacted."
+        return f"Simulated staff review request RVR{ref:04d} saved in the demo queue. No real staff have been contacted."
 
-
-init_db()
-init_analytics()
 
 server = AgentServer()
 
@@ -407,6 +404,16 @@ async def my_agent(ctx: JobContext):
     ctx.log_context_fields = {
         "room": ctx.room.name,
     }
+
+    room_name = ctx.room.name
+    if is_public_room(room_name):
+        try:
+            if not await asyncio.to_thread(STORE.claim_public_call, room_name):
+                ctx.shutdown(reason="Demo room is not available")
+                return
+        except StorageError:
+            ctx.shutdown(reason="Demo database is unavailable")
+            return
 
     session = AgentSession(
         stt=inference.STT(
@@ -436,8 +443,21 @@ async def my_agent(ctx: JobContext):
 
     assistant = Assistant()
     # Match analytics to the exact LiveKit room used by the dashboard.
-    assistant.call_id = ctx.room.name
+    assistant.call_id = room_name
+    assistant.scope = scope_for_room(room_name)
+    writer_task = asyncio.create_task(assistant.event_writer())
     assistant.record_event("call_started")
+
+    async def finish_events():
+        assistant.record_event("call_closed")
+        try:
+            await asyncio.wait_for(assistant.event_queue.join(), timeout=7)
+        except asyncio.TimeoutError:
+            logger.warning("Demo event queue did not fully drain.")
+        finally:
+            writer_task.cancel()
+
+    ctx.add_shutdown_callback(finish_events)
 
     @session.on("user_input_transcribed")
     def on_transcript(event):
@@ -470,6 +490,22 @@ async def my_agent(ctx: JobContext):
 
     await ctx.connect()
 
+    if is_public_room(room_name):
+        async def end_demo_at_limit():
+            await asyncio.sleep(DEMO_SECONDS)
+            try:
+                await ctx.delete_room()
+            finally:
+                ctx.shutdown(reason="Three-minute demo call limit")
+
+        limit_task = asyncio.create_task(end_demo_at_limit())
+
+        async def cancel_limit():
+            if not limit_task.done():
+                limit_task.cancel()
+
+        ctx.add_shutdown_callback(cancel_limit)
+
     await session.generate_reply(
         instructions=(
             "Introduce yourself as RetinaVoice, a demo retinal "
@@ -480,4 +516,5 @@ async def my_agent(ctx: JobContext):
 
 
 if __name__ == "__main__":
+    STORE.initialize()
     cli.run_app(server)

@@ -1,23 +1,56 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
-name = "retinavoice-ai"
-version = "0.1.0"
-description = "A research prototype for voice-driven retinal follow-up workflows"
-readme = "README.md"
-requires-python = ">=3.11,<3.14"
+name = "agent-starter-python"
+version = "1.0.0"
+description = "Simple voice AI assistant built with LiveKit Agents for Python"
+requires-python = ">=3.10, <3.15"
+
 dependencies = [
-    "livekit-agents==1.9.6",
-    "livekit-api==2.0.1",
-    "livekit-protocol==2.0.1",
-    "livekit-plugins-ai-coustics==0.3.6",
-    "python-dotenv==1.2.4",
-    "streamlit>=1.55,<2",
-    "pandas>=2.2,<4",
-    "plotly>=6,<7",
-    "numpy>=1.26",
-    "onnxruntime==1.32.0",
-    "pillow==13.0.0",
-    "huggingface-hub==2.8.0",
+    "huggingface-hub>=2.8.0",
+    "livekit-agents~=1.8",
+    "livekit-plugins-ai-coustics~=0.3",
+    "onnxruntime>=1.23.2",
+    "pandas>=2.3.3",
+    "pillow>=12.3.0",
+    "plotly>=7.2.0",
+    "psycopg[binary]>=3.2,<4",
+    "python-dotenv",
+    "streamlit>=1.65.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
 ]
 
 [tool.uv]
-package = false
+# yarl 1.24.1 was published with only a cp310 wheel and no sdist, so it can't
+# install on Python 3.11+. Remove this once upstream uploads the remaining wheels.
+constraint-dependencies = ["yarl<1.24"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-dir]
+"" = "src"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 88
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "B", "A", "C4", "UP", "SIM", "RUF"]
+ignore = ["E501"]  # Line too long (handled by formatter)
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

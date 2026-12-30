@@ -1,4 +1,7 @@
-import sqlite3
+﻿import os
+import sys
+import time
+import uuid
 import re
 from pathlib import Path
 import pandas as pd
@@ -6,9 +9,12 @@ import streamlit as st
 import plotly.express as px
 
 ROOT = Path(__file__).resolve().parent
-DB = ROOT / 'retinavoice.db'
+sys.path.insert(0, str(ROOT / 'src'))
+from retinavoice_db import Store, StorageError, QuotaReached, DEMO_SECONDS
+from dotenv import load_dotenv
+load_dotenv(ROOT / '.env.local')
 PATIENTS = {'RV1001': ('Ayesha Khan','Mild diabetic retinopathy','Routine ophthalmologist follow-up'), 'RV1002': ('Ahmed Ali','Moderate diabetic retinopathy','Prompt ophthalmologist review'), 'RV1003': ('Sara Malik','No apparent diabetic retinopathy','Routine screening as advised')}
-DEPLOYMENT = 'retinavoice-demo'
+DEPLOYMENT = os.getenv('RETINAVOICE_DEPLOYMENT', 'production')
 AGENT_NAME = 'RetinaVoice-AI'
 
 
@@ -24,30 +30,46 @@ def voice_panel():
     load_dotenv(ROOT / '.env.local')
     url, key, secret = (os.getenv(k) for k in ('LIVEKIT_URL', 'LIVEKIT_API_KEY', 'LIVEKIT_API_SECRET'))
     if not all((url, key, secret)):
-        st.error('LiveKit configuration is missing from .env.local.')
+        st.error('LiveKit configuration is missing. Set the three LiveKit credentials in the hosting secrets.')
         return
 
-    st.button('Prepare a new call', help='End the current call first. This creates a fresh room and temporary token.')
-    room_name = f'retinavoice-{uuid.uuid4().hex}'
-    identity = f'demo-{uuid.uuid4().hex}'
-    try:
-        token = (
-            api.AccessToken(key, secret)
-            .with_identity(identity)
-            .with_name('Demo caller')
-            .with_ttl(timedelta(minutes=15))
-            .with_grants(api.VideoGrants(room_join=True, room=room_name, can_publish=True, can_subscribe=True))
-            .with_room_config(api.RoomConfiguration(
-                agents=[api.RoomAgentDispatch(agent_name=AGENT_NAME, deployment=DEPLOYMENT)]
-            ))
-            .to_jwt()
-        )
-    except Exception as exc:
-        st.error(f'Unable to create a LiveKit call token ({type(exc).__name__}). Check the SDK version and credentials.')
-        return
+    st.caption("Three-minute demo calls. Use only the fictional patient names and IDs below. Do not share real health or personal information. Conversation text is logged for this demo session.")
+    consent = st.checkbox("I understand this is a simulated, recorded research demo.", key="rv_demo_consent")
+    if st.button("Prepare a new call", disabled=not consent, help="End the current call first. Each prepared call counts against the free demo allowance."):
+        room_name = f"retinavoice-{st.session_state.rv_scope}-{uuid.uuid4().hex}"
+        identity = f"demo-{uuid.uuid4().hex}"
+        try:
+            token = (
+                api.AccessToken(key, secret)
+                .with_identity(identity)
+                .with_name('Demo caller')
+                .with_ttl(timedelta(minutes=3))
+                .with_grants(api.VideoGrants(room_join=True, room=room_name, can_publish=True,
+                   can_publish_sources=["microphone"], can_publish_data=False, can_subscribe=True))
+                .with_room_config(api.RoomConfiguration(
+                    agents=[api.RoomAgentDispatch(agent_name=AGENT_NAME)]
+                ))
+                .to_jwt()
+            )
+            store.reserve_public_call(st.session_state.rv_scope, room_name)
+        except QuotaReached:
+            st.warning("The free demo call allowance has been reached. Please try again later.")
+            return
+        except Exception:
+            st.error("Unable to prepare a call. Check the LiveKit and database configuration.")
+            return
+        st.session_state.rv_call = {"url": url, "token": token, "identity": identity,
+                                    "room": room_name, "prepared_at": time.time()}
 
-    # Only the scoped, temporary access token and server URL reach the browser.
-    config = json.dumps({'url': url, 'token': token, 'identity': identity}).replace('<', '\\u003c')
+    call = st.session_state.get("rv_call")
+    if not consent or not call:
+        st.info("Accept the demo notice and prepare a call to begin.")
+        return
+    if time.time() - call["prepared_at"] > 420:
+        st.info("This call has expired. Prepare a new call to continue.")
+        return
+    room_name = call["room"]
+    config = json.dumps({k: call[k] for k in ("url", "token", "identity")}).replace("<", chr(92) + "u003c")
     panel = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -101,7 +123,7 @@ let closing = false, remoteAgent = null;
 function note(text, error=false){ $('notice').textContent=text; $('notice').classList.toggle('error',error); }
 function status(text, active=false, speaking=false){ $('status').textContent=text; $('orb').classList.toggle('live',active); $('orb').classList.toggle('speaking',speaking); }
 function connection(text, active=false){$('connection').textContent=text;$('dot').classList.toggle('active',active);}
-function clock(){if(!startedAt)return;const s=Math.floor((Date.now()-startedAt)/1000);$('timer').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');}
+function clock(){if(!startedAt)return;const s=Math.floor((Date.now()-startedAt)/1000);if(s>=180){closeCall('Three-minute demo limit reached.');return;}$('timer').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');}
 function showState(){
   if(!room || closing || room.state !== 'connected')return;
   const r=Array.from(room.remoteParticipants.values());
@@ -130,7 +152,7 @@ if(!window.LivekitClient){
 }
 $('start').onclick=async()=>{
   if(starting||ended||room)return;
-  if(!window.isSecureContext || !navigator.mediaDevices?.getUserMedia){note('Microphone access is unavailable. Open the dashboard on localhost in a supported browser.',true);return;}
+  if(!window.isSecureContext || !navigator.mediaDevices?.getUserMedia){note('Microphone access is unavailable. Open the dashboard over HTTPS or localhost in a supported browser.',true);return;}
   starting=true;$('start').disabled=true;
   status('Connecting…');connection('Connecting');note('Connecting securely to LiveKit.');
   try{
@@ -165,7 +187,7 @@ $('start').onclick=async()=>{
     connection('Connected',true);$('mute').disabled=false;
     note('Microphone is on. Use the mute button any time.');showState();
     if(!remoteAgent)waitTimer=setTimeout(()=>{
-      if(!remoteAgent&&!ended)note('No agent has joined yet. Verify lk agent dev --deployment retinavoice-demo is running in PowerShell, then end and prepare a new call.',true);
+      if(!remoteAgent&&!ended)note('No agent has joined yet. Check the cloud agent status, then end and prepare a new call.',true);
     },35000);
   }catch(e){
     const name=e?.name||'Error';
@@ -192,27 +214,22 @@ window.addEventListener('pagehide',()=>{if(room&&!ended){closing=true;room.disco
         html(panel.replace('__RETINAVOICE_CONFIG__', config), height=425, scrolling=True)
         st.caption('Use headphones for clearer audio. End your call before leaving this page.')
     with transcript_col:
-        live_call_transcript(room_name)
+        live_call_transcript(room_name, call['prepared_at'])
 
 
-def read_room_events(db_path, room_name):
-    with sqlite3.connect(db_path.as_uri()+'?mode=ro', uri=True, timeout=2) as conn:
-        return conn.execute(
-            'SELECT id,event,details,latency_ms,created_at FROM call_events WHERE call_id=? ORDER BY id',
-            (room_name,)
-        ).fetchall()
-
-
-@st.fragment(run_every=1)
-def live_call_transcript(room_name):
+@st.fragment(run_every=3)
+def live_call_transcript(room_name, prepared_at):
     st.subheader('Conversation')
+    if time.time() - prepared_at > 420:
+        st.caption("Call ended. View this session's saved events under Call analytics.")
+        return
     try:
-        rows = read_room_events(DB, room_name)
-    except sqlite3.Error:
+        rows = store.call_events(st.session_state.rv_scope, room_name)
+    except StorageError:
         st.warning('Waiting for the call event log.')
         return
     messages = [r for r in rows if r[1] in ('user_transcript','assistant_transcript')]
-    st.caption('Updates every second · Completed conversation turns')
+    st.caption('Updates every three seconds · Completed conversation turns')
     with st.container(height=335, border=True):
         if not messages:
             st.caption('Start a call and speak to RetinaVoice. Both sides will appear here after their turns.')
@@ -221,7 +238,7 @@ def live_call_transcript(room_name):
             label = 'You' if role == 'user' else 'RetinaVoice'
             with st.chat_message(role):
                 st.caption(label)
-                st.write(re.sub(r'<[^>]+>', '', details))
+                st.text(re.sub(r'<[^>]+>', '', details))
     tool_names = {
         'verification_success': 'Patient verified',
         'report_retrieved': 'Report retrieved',
@@ -396,20 +413,28 @@ def themed_bar(data, **kwargs):
 
 st.set_page_config(page_title='RetinaVoice AI', page_icon='👁', layout='wide')
 st.markdown(APP_CSS, unsafe_allow_html=True)
-if not DB.exists():
-    st.error('Database not found. Save dashboard_studio.py in the project root, beside retinavoice.db.'); st.stop()
+@st.cache_resource
+def get_store():
+    backend = Store(require_cloud=os.getenv("RETINAVOICE_REQUIRE_CLOUD") == "1")
+    backend.initialize()
+    return backend
+
+if "rv_scope" not in st.session_state:
+    st.session_state.rv_scope = uuid.uuid4().hex
+
 try:
-    with sqlite3.connect(DB.as_uri()+'?mode=ro', uri=True) as conn:
-        appointments=pd.read_sql_query('SELECT * FROM appointments ORDER BY date,time',conn)
-        events=pd.read_sql_query('SELECT * FROM call_events ORDER BY id',conn)
-        reviews=pd.read_sql_query('SELECT * FROM review_requests ORDER BY id DESC',conn)
-except (sqlite3.Error, pd.errors.DatabaseError) as exc:
-    st.error(f'Unable to read database: {exc}'); st.stop()
+    store = get_store()
+    frames = store.dashboard_rows(st.session_state.rv_scope)
+    appointments, events, reviews = (pd.DataFrame(rows, columns=names).drop(columns=["scope"], errors="ignore") for names, rows in frames)
+except StorageError:
+    st.error("Unable to connect to the demo database. Check the DATABASE_URL secret.")
+    st.stop()
+
 with st.sidebar:
     st.markdown(BRAND_HTML, unsafe_allow_html=True)
     page = st.radio('Workspace', ['Home','Overview','Voice agent','Patient records','Appointments','Call analytics','Human review','Retinal screening'], key='navigation')
-    st.button('Refresh data', width='stretch', help='Refreshes saved records. End an active call first.')
-    st.markdown('<div class="rv-side-note"><strong>Research demo</strong><br>Synthetic data only. Not for clinical use.</div>', unsafe_allow_html=True)
+    st.button('Refresh data', width='stretch', help='Refreshes your demo session records. End an active call first.')
+    st.markdown('<div class="rv-side-note"><strong>Research demo</strong><br>Synthetic data only. Not for clinical use.<br>Bookings, transcripts and reviews are isolated to your current browser session.</div>', unsafe_allow_html=True)
 
 PAGE_HEADERS = {
  'Overview': ('Voice operations', 'An overview of recorded calls, clinical workflow actions and system performance.'),
@@ -435,15 +460,14 @@ elif page=='Overview':
 elif page=='Voice agent':
     voice_panel()
     with st.expander('Connection help'):
-        st.code('lk agent dev --deployment retinavoice-demo', language='powershell')
-        st.write('Keep the worker running in another PowerShell window. If the embedded call does not connect, test using the Agent console URL printed by the worker.')
+        st.write('Allow microphone playback and access in your browser. If the agent is unavailable, end the call and prepare a new one later.')
     st.subheader('Demo identities'); st.dataframe(pd.DataFrame([(k,v[0]) for k,v in PATIENTS.items()],columns=['Patient ID','Name']),hide_index=True)
 elif page=='Patient records':
     for k,(name,result,followup) in PATIENTS.items():
         with st.container(border=True):
             st.subheader(name); st.caption(k); st.write(result); st.write(followup)
 elif page=='Appointments':
-    st.info('Active bookings only. Cancellations are recorded in call events.')
+    st.info('Your current demo session’s active bookings only. Cancellations are recorded in call events.')
     st.dataframe(appointments,hide_index=True,width='stretch')
     st.subheader('Booking activity'); st.dataframe(events[events.event.str.startswith('appointment')],hide_index=True,width='stretch')
 elif page=='Call analytics':
@@ -455,7 +479,7 @@ elif page=='Call analytics':
         a,b=st.columns(2); a.metric('Recorded duration',f'{duration:.0f} s' if duration is not None else 'Not available'); b.metric('Events',len(data))
         st.subheader('Conversation transcript')
         for row in data[data.event.isin(['user_transcript','assistant_transcript'])].itertuples():
-            with st.chat_message('user' if row.event=='user_transcript' else 'assistant'): st.write(re.sub(r'<[^>]+>','',row.details))
+            with st.chat_message('user' if row.event=='user_transcript' else 'assistant'): st.text(re.sub(r'<[^>]+>','',row.details))
         st.subheader('Measured tool latency (not voice response latency)'); measured=data.dropna(subset=['latency_ms'])
         if len(measured): st.plotly_chart(themed_bar(measured,x='event',y='latency_ms',labels={'latency_ms':'Milliseconds'}),width='stretch')
         st.subheader('Event log'); st.dataframe(data,hide_index=True,width='stretch')
@@ -474,4 +498,7 @@ else:
                 from retinal_classifier import predict
                 st.json(predict(sample))
             except Exception as exc: st.error(str(exc))
-    else: st.info('No sample images found.')
+    else: st.info('Sample images are not included in this hosted demo. The experimental classifier remains separate from the voice agent.')
+
+
+

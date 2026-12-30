@@ -1,0 +1,6 @@
+streamlit>=1.65.0,<2
+pandas>=2.3.3,<4
+plotly>=7.2.0,<8
+python-dotenv
+livekit-api
+psycopg[binary]>=3.2,<4

@@ -44,3 +44,63 @@ dashboard_final.py
 dashboard_voice.py
 .DS_Store
 Thumbs.db
+.env
+.env.*
+!.env.example
+.DS_Store
+__pycache__
+.idea
+KMS
+.venv
+.vscode
+*.egg-info
+.pytest_cache
+.ruff_cache
+
+# Claude Code
+.claude/settings.local.json
+.claude/worktrees/
+
+# OpenAI Codex
+.codex/config.local.toml
+
+# Gemini CLI
+.gemini/history/
+.gemini/tmp/
+.gemini/google_accounts.json
+.gemini/installation_id
+.gemini/oauth_creds.json
+
+# Cursor
+.cursor/chat/
+.cursor/rules/*.local.mdc
+
+# GitHub CLI
+.github/personal-instructions.md
+
+# Private data and credentials
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.streamlit/
+.livekit/
+.cache/
+.agents/
+.codex/
+
+# Local models and sample data
+/models/
+/sample_images/
+
+# Local backups and older versions
+/agent*.py
+/dashboard_studio_backup.py
+/dashboard_final.py
+/dashboard_voice.py
+/dashboard.py
+/src/agent_backup.py
+/src/agent_pre_final.py
+/src/agent_working_v1.py
+/livekit.toml
